@@ -29,15 +29,20 @@
 const TILE=16, W=26, H=26, FIELD_W=W*TILE, FIELD_H=H*TILE, HUD_W=80, TOTAL_W=FIELD_W+HUD_W;
 const FPS=60, DT=1/FPS, MAX_FRAME=1/10;
 const EMPTY=0, BRICK=1, CONCRETE=2, STEEL=3, FOREST=4, WATER=5, ICE=6, BASE=7;
-const PLAYER_SPEED=0.9*TILE;          // px/сек (ТЗ 3: ~0.75–1.0 тайл/сек — принято 0.9)
-const PLAYER_FIRE_CD=24;              // тиков между выстрелами (анти-мультивыстрел)
-const BULLET_SPEED=4;                 // px/кадр (ТЗ 3) -> 0.25 тайла/тик
-const PLY_BULLETS_L1=1;               // лимит пуль уровня 1 (2 с уровня 3)
+const PLAYER_SPEED=0.9*TILE;        // px/сек (ТЗ 3: ~0.75–1.0 тайл/сек — принято 0.9)
+const PLAYER_FIRE_CD=24;            // тиков между выстрелами (анти-мультивыстрел)
+const BULLET_SPEED=4;               // px/кадр (ТЗ 3) -> 0.25 тайла/тик
+const PLY_BULLETS_L1=1;             // лимит пуль уровня 1 (2 с уровня 3)
 const MAX_ENEMIES=4, ENEMY_TOTAL=20;
+const RESPAWN_TICKS=60;             // респавн через 1 с (ТЗ 3: через 1 с)
+const IMMORTAL_TICKS=90;            // вспышка-неуязвимость после респавна
+const EXPLODE_TICKS=22;             // длительность взрыва в тиках
+const SCORE_BY_TYPE=[100,200,300,400];  // ТЗ 7: обычный/быстрый/пушечный/бронированный
+const BULLET_HIT_RANGE=0.45;        // дистанция пуля↔пуля и пуля↔танк
 const S_TITLE=0,S_PLAY=1,S_PAUSE=2,S_GAMEOVER=3,S_LEVEL=4;
 const clamp=(v,a,b)=>v<a?a:v>b?b:v;
 
-/* ===== Карта 26×26 (итерация 2: заготовка с кирпичом/бетоном/водой/лесом/льдом + база) ===== */
+/* ===== Карта 26×26 ===== */
 function buildMap(){
   const g=new Array(H);
   for(let y=0;y<H;y++){ g[y]=new Array(W).fill(EMPTY); g[y][0]=STEEL; g[y][W-1]=STEEL; }
@@ -76,7 +81,7 @@ let brickQ={};
 function qGet(x,y){ const k=x+','+y; return brickQ[k]||[1,1,1,1]; }
 function qSet(x,y,q){ if(q.some(v=>v===1)) brickQ[x+','+y]=q; else delete brickQ[x+','+y]; }
 
-/* ===== Ввод (система: анти-повтор, edge-triggered действия) ===== */
+/* ===== Ввод (анти-повтор, edge-triggered) ===== */
 const key={}, act={enter:false,p:false,r:false,fire:false};
 addEventListener('keydown',e=>{
   const k=e.key;
@@ -96,80 +101,106 @@ function isDown(k){ return !!key[k]; }
 let ac=null;
 function audioFirstGlow(){ if(ac) return; try{ ac=new (window.AudioContext||window.webkitAudioContext)(); if(ac.state==='suspended') ac.resume(); }catch(e){ ac=null; } }
 function beep(f,d,t,v){ if(!ac) return; try{ const o=ac.createOscillator(),g=ac.createGain(); o.type=t||'square'; o.frequency.setValueAtTime(f,ac.currentTime); g.gain.setValueAtTime(v||0.04,ac.currentTime); g.gain.exponentialRampToValueAtTime(0.0001,ac.currentTime+d/1000); o.connect(g); g.connect(ac.destination); o.start(); o.stop(ac.currentTime+d/1000+0.02); }catch(e){} }
+function sExplode(){ beep(160,90,'sawtooth',0.05); beep(90,120,'sawtooth',0.04); }
 
 /* ===== Сущности ===== */
-function makePlayer(){ return { x:Math.floor(W/2)+0.5, y:H-3.5, dir:0, cd:0, lives:3, state:'alive', dead:false, immortal:0, level:1, vx:0,vy:0 }; }
+function makePlayer(){ return { x:Math.floor(W/2)+0.5, y:H-3.5, dir:0, cd:0, lives:3, state:'alive', dead:false, spawnCd:0, immortal:0, level:1 }; }
 function makeEnemy(){ return { x:0,y:0,dir:1,type:0,hp:1,cd:0,wander:0,speed:0.3,speedB:0.2,fire:1.0 }; }
 
 let grid=buildMap(); { const v=validateMap(grid); if(!v.ok) console.error('MAP INVALID',v.reason); }
-let player=makePlayer(), bullets=[], enemies=[];
+let player=makePlayer(), bullets=[], enemies=[], explosions=[];
 let enemyLeft=ENEMY_TOTAL, score=0, level=1, gameState=S_TITLE, subTimer=0, baseHit=false;
 let pvx=0,pvy=0;
 function spawnEnemiesSystem(){}   // итерация 5
 function aiSystem(){}            // итерация 5
 function bonusesSystem(){}       // итерация 7
 
-/* ===== Движение/коллизии (физика, итерация 2) ===== */
-function moveEntity(e,dx,dy,others){
+/* ===== Физика (итерация 2) ===== */
+function moveEntity(e,dx,dy){
   const nx=e.x+dx,ny=e.y+dy;
   if(nx<0.45||nx>W-0.45||ny<0.45||ny>H-0.45) return false;
   const cs=[[nx-0.4,ny-0.4],[nx+0.4,ny-0.4],[nx-0.4,ny+0.4],[nx+0.4,ny+0.4]];
   for(const[cx,cy]of cs){ const t=tileAt(cx,cy); if(t===BRICK||t===STEEL||t===CONCRETE||t===WATER||t===BASE) return false; }
-  const all=[player,...enemies,...(others||[])];
+  const all=[player,...enemies];
   for(const o of all){ if(o===e) continue; if(Math.abs(o.x-nx)<0.9&&Math.abs(o.y-ny)<0.9) return false; }
   e.x=nx; e.y=ny; return true;
 }
 function isIce(x,y){ return tileAt(x,y)===ICE; }
 function onIce(){ return isIce(player.x,player.y); }
 function inForest(x,y){ return tileAt(x,y)===FOREST; }
+function spawnPoint(){ return { x:Math.floor(W/2)+0.5, y:H-3.5 }; }
 
-/* Пуля vs тайлы (ТЗ 2, чек 11.2) */
+/* ===== Пули, попадания, взрывы (итерация 3: ТЗ 3, чек 11.3/11.7) ===== */
+function explodeAt(x,y){ explosions.push({x,y,t:EXPLODE_TICKS}); sExplode(); }
+
 function bulletVsTile(b,i){
   const tx=Math.floor(b.x),ty=Math.floor(b.y);
   if(!inBounds(tx,ty)){ bullets.splice(i,1); return; }
   const t=grid[ty][tx];
-  if(t===STEEL||t===CONCRETE){ bullets.splice(i,1); beep(300,30,'square',0.02); return; }   // стоп, сосед не рушим
+  if(t===STEEL||t===CONCRETE){ bullets.splice(i,1); beep(300,30,'square',0.02); return; }
   if(t===BASE){ bullets.splice(i,1); baseHit=true; gameState=S_GAMEOVER; subTimer=60; setOverlay(false); beep(110,260,'sawtooth',0.05); return; }
-  if(t===WATER||t===FOREST||t===ICE) return;   // пуля пролетает (лес/вода/лёд не останавливают)
+  if(t===WATER||t===FOREST||t===ICE) return;
   if(t===BRICK){
     const fx=b.x-tx, fy=b.y-ty;
     let q;
-    if(b.dy<0) q= fx<0.5?2:3;
-    else if(b.dy>0) q= fx<0.5?0:1;
-    else if(b.dx>0) q= fy<0.5?0:2;
-    else q= fy<0.5?1:3;
+    if(b.dy<0) q= fx<0.5?2:3; else if(b.dy>0) q= fx<0.5?0:1; else if(b.dx>0) q= fy<0.5?0:2; else q= fy<0.5?1:3;
     let qs=qGet(tx,ty).slice(); qs[q]=0;
     if(fx>0.3&&fx<0.7&&fy>0.3&&fy<0.7) qs[q^1]=0;
     qSet(tx,ty,qs); if(!qs.some(v=>v===1)) grid[ty][tx]=EMPTY;
-    bullets.splice(i,1); score+=5; beep(520,35,'square',0.02); return;
+    bullets.splice(i,1); if(b.owner==='player') score+=5; beep(520,35,'square',0.02); return;
   }
-  // EMPTY/FOREST/WATER/ICE: пуля пролетает (ничего не делаем) — исчезает только на границе поля (проверка в bulletsSystem)
 }
 function bulletsSystem(){
+  const deadB=new Set();
+  for(let i=0;i<bullets.length;i++)for(let j=i+1;j<bullets.length;j++){
+    const a=bullets[i],b=bullets[j];
+    if((a.owner==='player')!==(b.owner==='player') && Math.abs(a.x-b.x)<BULLET_HIT_RANGE && Math.abs(a.y-b.y)<BULLET_HIT_RANGE){ deadB.add(i); deadB.add(j); }
+  }
+  if(deadB.size){ const idx=[...deadB].sort((a,c)=>c-a); for(const i of idx) bullets.splice(i,1); }
   for(let i=bullets.length-1;i>=0;i--){
     const b=bullets[i]; b.x+=b.dx; b.y+=b.dy;
     if(b.x<0||b.x>W||b.y<0||b.y>H){ bullets.splice(i,1); continue; }
-    /* пуля↔пуля и пуля↔танк — итерация 4 (ТЗ 11.3); здесь только тайлы */
     bulletVsTile(b,i);
+    if(i>=bullets.length||bullets[i]!==b) continue;
+    const tanks=[player,...enemies];
+    for(let j=tanks.length-1;j>=0;j--){
+      const tk=tanks[j];
+      if(tk.dead) continue;
+      if(tk===player&&player.immortal>0) continue;
+      if(Math.abs(tk.x-b.x)<BULLET_HIT_RANGE&&Math.abs(tk.y-b.y)<BULLET_HIT_RANGE){
+        bullets.splice(i,1);
+        if(b.owner==='player'&&tk!==player){
+          tk.hp--; explodeAt(tk.x,tk.y);
+          if(tk.hp<=0){ const ei=enemies.indexOf(tk); if(ei>=0) enemies.splice(ei,1); score+=SCORE_BY_TYPE[tk.type]||100; enemyLeft--; }
+          else beep(420,40,'square',0.03);
+        }else if(b.owner!=='player'&&tk===player){
+          player.lives--; player.dead=true; player.state='dead';
+          explodeAt(player.x,player.y);
+          if(player.lives<=0){ gameState=S_GAMEOVER; subTimer=0; setOverlay(true,'GAME OVER — жизни кончились'); beep(70,320,'sawtooth',0.05); }
+          else { player.spawnCd=RESPAWN_TICKS; beep(240,80,'sawtooth',0.04); }
+        }
+        break;
+      }
+    }
   }
 }
 
-/* Игрок: 4 направления, прилипание к полутайлу при повороте, лёд, лимит пуль, анти-мультивыстрел */
+/* ===== Игрок (итерация 2 + смерть/респавн итерация 3) ===== */
 function updatePlayer(){
-  if(player.dead) return;
-  const spd=PLAYER_SPEED*TILE/60? PLAYER_SPEED/60/1+0 : 0.9/60;   // тайлов/тик
+  if(player.dead){ return; }
+  const spd=0.9/60;
   let ix=0,iy=0,ndir=player.dir;
   if(isDown('ArrowUp')||isDown('w')||isDown('W')){ iy=-spd; ndir=0; }
   else if(isDown('ArrowDown')||isDown('s')||isDown('S')){ iy=spd; ndir=1; }
   else if(isDown('ArrowRight')||isDown('d')||isDown('D')){ ix=spd; ndir=2; }
   else if(isDown('ArrowLeft')||isDown('a')||isDown('A')){ ix=-spd; ndir=3; }
   if(ndir!==player.dir){
-    if(ndir===0||ndir===1) player.x=Math.round(player.x*2)/2;   // прилипание: ось движения на полутайл
+    if(ndir===0||ndir===1) player.x=Math.round(player.x*2)/2;
     else player.y=Math.round(player.y*2)/2;
     player.dir=ndir;
   }
   const ice=onIce();
-  pvx= ice? pvx*0.84+ix : ix;     // лёд: инерция с замедлением (ощущается)
+  pvx= ice? pvx*0.84+ix : ix;
   pvy= ice? pvy*0.84+iy : iy;
   const noInput=!isDown('ArrowUp')&&!isDown('ArrowDown')&&!isDown('ArrowLeft')&&!isDown('ArrowRight')&&!isDown('w')&&!isDown('W')&&!isDown('s')&&!isDown('S')&&!isDown('a')&&!isDown('A')&&!isDown('d')&&!isDown('D');
   if(noInput&&!ice){ pvx=0;pvy=0; }
@@ -183,13 +214,19 @@ function updatePlayer(){
     }
     player.cd=PLAYER_FIRE_CD;
   }
+  if(player.immortal>0) player.immortal--;
 }
 
 /* ===== Состояния ===== */
-function setOverlay(show,title){ const ov=document.getElementById('overlay'); if(title) ov.querySelector('h1').textContent=title; ov.classList.toggle('hidden',!show); }
+const overlayEl=document.createElement('div');
+overlayEl.id='overlay'; overlayEl.style.cssText='position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:rgba(8,12,6,0.82);text-align:center;z-index:5';
+overlayEl.innerHTML='<h1 style="font-size:clamp(28px,6vw,64px);margin:0;color:#ffd257;letter-spacing:3px">ТАНЧИКИ</h1><p style="font-size:clamp(13px,2.3vw,18px);max-width:640px;line-height:1.5;color:#e8e8e8">Enter — старт · Стрелки/WASD — движение · Space — выстрел · P — пауза · R — заново</p>';
+document.body.appendChild(overlayEl);
+function setOverlay(show,title){ overlayEl.querySelector('h1').textContent=title||'ТАНЧИКИ'; overlayEl.style.display=show?'flex':'none'; }
+
 function resetMatch(full){
   grid=buildMap(); brickQ={};
-  player=makePlayer(); bullets=[]; enemies=[]; enemyLeft=ENEMY_TOTAL; score=0; baseHit=false; subTimer=0;
+  player=makePlayer(); bullets=[]; enemies=[]; explosions=[]; enemyLeft=ENEMY_TOTAL; score=0; baseHit=false; subTimer=0;
   if(full) level=1;
   setOverlay(false); updateHud();
 }
@@ -198,7 +235,7 @@ function startLevel(){ resetMatch(false); gameState=S_PLAY; beep(440,60,'square'
 /* ===== HUD ===== */
 function updateHud(){ document.getElementById('hLevel').textContent=level; document.getElementById('hLives').textContent=player.lives; document.getElementById('hScore').textContent=score; document.getElementById('hEnemies').textContent=enemyLeft; document.getElementById('hTank').textContent=player.level; }
 
-/* ===== Update ===== */
+/* ===== Update (фикс. шаг 60/сек) ===== */
 let _t=0;
 function update(dt){
   _t++;
@@ -208,13 +245,18 @@ function update(dt){
   }
   if(act.p){ act.p=false;
     if(gameState===S_PLAY) gameState=S_PAUSE;
-    else if(gameState===S_PAUSE) gameState=S_PLAY;   // пауза во время паузы — снять, не ломать
+    else if(gameState===S_PAUSE) gameState=S_PLAY;
   }
   if(act.r){ act.r=false; resetMatch(true); gameState=S_TITLE; setOverlay(true,'ТАНЧИКИ'); }
   if(subTimer>0) subTimer--;
-  if(gameState===S_GAMEOVER){ if(subTimer<=0){ setOverlay(true,'База уничтожена — GAME OVER'); beep(80,300,'sawtooth',0.04); } }
+  if(gameState===S_GAMEOVER){ if(subTimer<=0) setOverlay(true,'База уничтожена — GAME OVER'); }
   if(gameState===S_LEVEL){ if(subTimer<=0) gameState=S_PLAY; }
-  if(gameState===S_PLAY){ updatePlayer(); bulletsSystem(); }
+  if(gameState===S_PLAY){
+    if(player.dead&&player.spawnCd>0){ player.spawnCd--; if(player.spawnCd<=0){ const s=spawnPoint(); player.x=s.x; player.y=s.y; player.dead=false; player.dir=0; player.immortal=IMMORTAL_TICKS; beep(660,50,'square',0.03); } }
+    updatePlayer();
+    bulletsSystem();
+    for(let i=explosions.length-1;i>=0;i--){ explosions[i].t--; if(explosions[i].t<=0) explosions.splice(i,1); }
+  }
   updateHud();
 }
 
@@ -254,18 +296,31 @@ function drawField(){
   for(let y=0;y<H;y++)for(let x=0;x<W;x++){
     const t=grid[y][x];
     if(t!==BRICK&&t!==FOREST) drawTile(x,y,t);
-    if(t===BRICK){ ctx.fillStyle='#b06a3a'; ctx.fillRect(x*TILE,y*TILE,TILE,TILE); }  // фон кирпича; подблоки — drawBricks
+    if(t===BRICK){ ctx.fillStyle='#b06a3a'; ctx.fillRect(x*TILE,y*TILE,TILE,TILE); }
   }
   drawBricks();
 }
-function drawTank(x,y,color){
+function drawTankBody(x,y,dir,color){
   const px=x*TILE,py=y*TILE;
-  ctx.save(); ctx.translate(px+8,py+8); ctx.rotate(player.dir===0?0:player.dir===1?Math.PI:player.dir===2?Math.PI/2:-Math.PI/2); ctx.translate(-px-8,-py-8);
+  ctx.save(); ctx.translate(px+8,py+8); ctx.rotate(dir===0?0:dir===1?Math.PI:dir===2?Math.PI/2:-Math.PI/2); ctx.translate(-px-8,-py-8);
   ctx.fillStyle=color; ctx.fillRect(px+2,py+3,12,10);
   ctx.fillStyle='#000'; ctx.fillRect(px+6,py-2,4,5);
   ctx.restore();
 }
-function drawForestOverlay(){   // лес поверх танков — скрывает (ТЗ 2, чек 11.9)
+function drawPlayer(){
+  if(player.dead) return;
+  if(player.immortal>0&&Math.floor(player.immortal/4)%2===0) return;
+  if(inForest(player.x,player.y)) return;
+  drawTankBody(player.x,player.y,player.dir,'#f2c14e');
+}
+function drawExplosions(){
+  for(const ex of explosions){
+    const r=(1-ex.t/EXPLODE_TICKS)*TILE*0.9, px=ex.x*TILE, py=ex.y*TILE;
+    ctx.fillStyle='#ff8a3a'; ctx.fillRect(px-r/2,py-r/2,r,r);
+    ctx.fillStyle='#ffd257'; ctx.fillRect(px-r/4,py-r/4,r/2,r/2);
+  }
+}
+function drawForestOverlay(){
   for(let y=0;y<H;y++)for(let x=0;x<W;x++) if(grid[y][x]===FOREST){
     ctx.fillStyle='rgba(44,92,44,0.92)'; ctx.fillRect(x*TILE,y*TILE,TILE,TILE);
     ctx.fillStyle='#265426'; ctx.beginPath(); ctx.arc(x*TILE+8,y*TILE+8,6,0,7); ctx.fill();
@@ -278,8 +333,9 @@ function render(){
   drawField();
   if(gameState!==S_TITLE){
     bullets.forEach(b=>{ ctx.fillStyle='#fff'; ctx.fillRect(b.x*TILE-1,b.y*TILE-1,3,3); });
-    if(gameState!==S_GAMEOVER&&!inForest(player.x,player.y)) drawTank(player.x,player.y,'#f2c14e');  // лес скрывает игрока
+    if(gameState!==S_GAMEOVER) drawPlayer();
   }
+  drawExplosions();
   drawForestOverlay();
   if(gameState===S_TITLE){ ctx.fillStyle='rgba(0,0,0,0.45)'; ctx.fillRect(0,0,FIELD_W,FIELD_H); drawTitle(); }
   if(gameState===S_PAUSE){ ctx.fillStyle='rgba(0,0,0,0.5)'; ctx.fillRect(0,0,FIELD_W,FIELD_H); drawPause(); }
@@ -290,13 +346,6 @@ function drawTitle(){ mono('ТАНЧИКИ',38,FIELD_W/2-2,150,'#ffd257'); mono(
 function drawPause(){ mono('ПАУЗА',32,FIELD_W/2,210,'#ffd257'); mono('P — продолжить',16,FIELD_W/2,250); }
 function drawGameOver(){ mono('GAME OVER',34,FIELD_W/2,190,'#ff6b6b'); mono('Счёт: '+score,20,FIELD_W/2,232); mono('R — заново · Enter — старт',15,FIELD_W/2,270); }
 function drawLevelBanner(){ mono('LEVEL '+level,36,FIELD_W/2,210,'#ffd257'); }
-
-/* overlay */
-const overlayEl=document.createElement('div');
-overlayEl.id='overlay'; overlayEl.style.cssText='position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:rgba(8,12,6,0.82);text-align:center;z-index:5';
-overlayEl.innerHTML='<h1 style="font-size:clamp(28px,6vw,64px);margin:0;color:#ffd257;letter-spacing:3px">ТАНЧИКИ</h1><p style="font-size:clamp(13px,2.3vw,18px);max-width:640px;line-height:1.5;color:#e8e8e8">Enter — старт · Стрелки/WASD — движение · Space — выстрел · P — пауза · R — заново</p>';
-document.body.appendChild(overlayEl);
-function setOverlay(show,title){ overlayEl.querySelector('h1').textContent=title||'ТАНЧИКИ'; overlayEl.style.display=show?'flex':'none'; }
 
 /* ===== Фиксированный цикл 60 upd/сек, рендер по rAF ===== */
 let last=performance.now(), acc=0;
