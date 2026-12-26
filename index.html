@@ -79,7 +79,7 @@ const MAP = [
  "20000000002000200000000002",
  "20110000002000200000011002",
  "20000000002000200000000002",
- "22222222222222222222222222",
+ "22222222222000222222222222",
  "22222222222555222222222222"
 ].map(r=>r.split('').map(Number));
 let grid = MAP.map(row=>row.slice());
@@ -98,7 +98,7 @@ addEventListener('resize', resize);
 function tileAt(x,y){ if(x<0||y<0||x>=W||y>=H) return 2; return grid[Math.floor(y)][Math.floor(x)]; }
 function solid(x,y){ const t=tileAt(x,y); return t===1||t===2||t===3||t===5; }
 
-const player = { x:12.5, y:24, dir:0, cd:0, lives:3, spawnCd:0, dead:false, immortal:0 };
+const player = { x:12.5, y:22.5, dir:0, cd:0, lives:3, spawnCd:0, dead:false, immortal:0 };
 let bullets=[], enemies=[], enemyQueue=20, enemySpawnCd=60, score=0, level=1;
 let gameState='ready';
 
@@ -236,7 +236,7 @@ function loop(){
 
 document.getElementById('startBtn').addEventListener('click',()=>{
   bullets=[]; enemies=[]; enemyQueue=20; score=0; level=1;
-  player.lives=3; player.dead=false; player.x=12.5; player.y=24; player.dir=0; player.immortal=0; player.spawnCd=0;
+  player.lives=3; player.dead=false; player.x=12.5; player.y=22.5; player.dir=0; player.immortal=0; player.spawnCd=0;
   document.getElementById('lives').textContent=3; document.getElementById('score').textContent=0; document.getElementById('level').textContent=1;
   grid = MAP.map(row=>row.slice());
   document.getElementById('overlay').classList.add('hidden');
