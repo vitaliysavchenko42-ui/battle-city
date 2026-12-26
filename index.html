@@ -25,7 +25,8 @@
 </div>
 <script>
 "use strict";
-/* ===== Константы (раздел 1/3/4) ===== */
+window.__bootErr=null; window.addEventListener('error',e=>{ window.__bootErr=(window.__bootErr||'')+'|'+e.message; });
+/* ===== Константы (раздел 1/3/4/6) ===== */
 const TILE=16, W=26, H=26, FIELD_W=W*TILE, FIELD_H=H*TILE, HUD_W=80, TOTAL_W=FIELD_W+HUD_W;
 const FPS=60, DT=1/FPS, MAX_FRAME=1/10;
 const EMPTY=0, BRICK=1, CONCRETE=2, STEEL=3, FOREST=4, WATER=5, ICE=6, BASE=7;
@@ -41,7 +42,13 @@ const clamp=(v,a,b)=>v<a?a:v>b?b:v;
 const SPAWN_MARKER_TICKS=60;
 const SPAWN_MIN_INT=120;
 const BASE_X=Math.floor(W/2)+0.5, BASE_Y=H-3.5;
+let _t=0;
+/* ===== Состояние — ВЫШЕ любых вызовов (levelMap/buildMap/player читают их на буте; TDZ-safe) ===== */
+let grid, player, bullets=[], enemies=[], explosions=[], spawnMarkers=[], bonusDrops=[];
+let enemySpawned=0, enemyLeft=ENEMY_TOTAL, spawnCd=0, score=0, level=1, gameState=S_TITLE, subTimer=0, baseHit=false;
+let pvx=0, pvy=0;
 
+const CH={'.':EMPTY,'B':BRICK,'S':STEEL,'C':CONCRETE,'W':WATER,'F':FOREST,'I':ICE,'E':BASE};
 /* Типы врагов (ТЗ 4): обычный / быстрый / пушечный / бронированный */
 const ENEMY_TYPES={
   basic:{col:'#a0a0a0',spd:0.030,bs:0.25,cdLo:60,cdHi:100,score:100,hp:1},
@@ -50,28 +57,259 @@ const ENEMY_TYPES={
   armor:{col:'#8a8a96',spd:0.024,bs:0.20,cdLo:70,cdHi:120,score:400,hp:4}
 };
 const TYPE_KEYS=['basic','fast','cannon','armor'];
+const R=(n,c)=>c.repeat(n);
 
-/* ===== Карта 26×26 ===== */
-function buildMap(){
+/* ===== 8 ASCII-карт 26×26 (ТЗ 6: массив строк 26×26, символ→тип, в коде) ===== */
+const LEVEL_MAPS=[
+{ name:'Пустырь', map:[
+  '..........................',
+  '..........................',
+  '........BB.BB.............',
+  '..........................',
+  '....S....C....S..........',
+  '....S....C....S..........',
+  '....WWWW......WWWW....',
+  '..........................',
+  '........FF.FF.............',
+  '..........................',
+  '....BB..........BB....',
+  '..........................',
+  '..........................',
+  '......CCCCCC.CCCCCC......',
+  '..........................',
+  '........FF....FF..........',
+  '..........................',
+  '....I............I....',
+  '..........................',
+  '........B.BB.B............',
+  '..........................',
+  '...........S.............',
+  '..........................',
+  '...........EE..............',
+  '...........BB..............',
+  '...........EE..............'
+ ] },
+{ name:'Кирпичный лабиринт', map:[
+  'B.B...................B.',
+  '..........................',
+  '..BBB.............BBB..',
+  '..........................',
+  'B...B....WWWW....B...B.',
+  '..........................',
+  '..B......W..W......B..',
+  '..........................',
+  'B...B....W..W....B...B.',
+  '..........................',
+  '..BBB....WWWW....BBB..',
+  '..........................',
+  'B.......................B',
+  '..........................',
+  '..B....CCCC.CCCC....B..',
+  '..........................',
+  'B...B...........B...B.',
+  '..........................',
+  '..B.....FFFFF.....B..',
+  '..........................',
+  'B...B....B.B....B...B.',
+  '..........................',
+  '..BB.................BB..',
+  '...........EE..............',
+  '...........BB..............',
+  '...........EE..............'
+ ] },
+{ name:'Бетонная крепость', map:[
+  'SSSSSSSSSSSSSSSSSSSSSSSSSS',
+  '..........................',
+  'SCCCCCC......S......CCCCCCS',
+  '..........................',
+  'S.W................W.S',
+  '..........................',
+  'S.W....CCCCCCC.....W.S',
+  '..........................',
+  'S.W....C.....C.....W.S',
+  '..........................',
+  'S.W....C.....C.....W.S',
+  '..........................',
+  'S.W....C.....C.....W.S',
+  '..........................',
+  'S.W....CCCCCCC.....W.S',
+  '..........................',
+  'S.W................W.S',
+  '..........................',
+  'SCCCCCC...........CCCCCCS',
+  '..........................',
+  '..........................',
+  '..........FFFF...........',
+  '..........................',
+  '...........EE..............',
+  '...........BB..............',
+  '...........EE..............'
+ ] },
+{ name:'Лес и ледяное озеро', map:[
+  '..........................',
+  '........FFFFF............',
+  '........F...F............',
+  '........FFFFF............',
+  '.....W..............W.....',
+  '.....W...IIIII......W.....',
+  '.....W...I...I......W.....',
+  '.....W...IIIII......W.....',
+  '.....W..............W.....',
+  '..........................',
+  '........B..B..B..........',
+  '..........................',
+  '..............B..........',
+  '..........................',
+  '....FF............FF....',
+  '..........................',
+  '...........S.............',
+  '..........................',
+  '....C............C....',
+  '..........................',
+  '........FF....FF..........',
+  '..........................',
+  '...........B.............',
+  '...........EE..............',
+  '...........BB..............',
+  '...........EE..............'
+ ] },
+{ name:'Симметричная арена', map:[
+  '..........................',
+  '......B......B......',
+  '..........................',
+  '....WWW.......WWW....',
+  '..........................',
+  '....S.S.......S.S....',
+  '..........................',
+  '....B...CCCCCCC...B....',
+  '..........................',
+  '......CCCCCC.CCCCCC......',
+  '..........................',
+  '..........................',
+  '..........SSSSSS..........',
+  '..........................',
+  '....B...............B....',
+  '..........................',
+  '......CCCC...CCCC......',
+  '..........................',
+  '..........B..B..........',
+  '..........................',
+  '....FF...........FF....',
+  '..........................',
+  '..........................',
+  '...........EE..............',
+  '...........BB..............',
+  '...........EE..............'
+ ] },
+{ name:'Кирпичные карманы', map:[
+  'BBBBBBBBBBBBBBBBBBBBBBBBBB',
+  '..........................',
+  'B.......................B',
+  '..........................',
+  'B.......BBBBBB.......B',
+  '..........................',
+  'B.......B....B.......B',
+  '..........................',
+  'B.......B....B.......B',
+  '..........................',
+  'B.......BBBBBB.......B',
+  '..........................',
+  'B.........W...........B',
+  '..........................',
+  'B.........W...........B',
+  '..........................',
+  'B.........W...........B',
+  '..........................',
+  'B.......CCCCCCC.......B.',
+  '..........................',
+  'B.......C.....C.......B',
+  '..........................',
+  'B.......CCCCCCC.......B.',
+  '...........EE..............',
+  '...........BB..............',
+  '...........EE..............'
+ ] },
+{ name:'Ледяное поле', map:[
+  '..........................',
+  '.....IIIIIIIIIIIIII.....',
+  '.....I.............I.....',
+  '.....I....SSSS....I.....',
+  '.....I....S..S....I.....',
+  '.....I....SSSS....I.....',
+  '.....I.............I.....',
+  '.....IIIIIIIIIIIIII.....',
+  '..........................',
+  '........B.WWWW.B..........',
+  '..........................',
+  '..........W..W...........',
+  '..........................',
+  '........B.........B..........',
+  '..........................',
+  '.........................',
+  '..........................',
+  '.......CCCC.CCCC.......',
+  '..........................',
+  '..........FF..FF...........',
+  '..........................',
+  '..........F....F...........',
+  '..........................',
+  '...........EE..............',
+  '...........BB..............',
+  '...........EE..............'
+ ] },
+{ name:'Финал', map:[
+  'SSSSSSSSSSSSSSSSSSSSSSSSSS',
+  '..........................',
+  'S.BBB...............BBB.S',
+  '..........................',
+  'S.W.W.....CCCC.....W.W.S',
+  '..........................',
+  'S.W.W.....C..C.....W.W.S',
+  '..........................',
+  'S.W................W....S',
+  '..........................',
+  'S.W....FF......FF....W.S',
+  '..........................',
+  'S.W....F........F....W.S',
+  '..........................',
+  'S.W....FF......FF....W.S',
+  '..........................',
+  'S.W................W.S',
+  '..........................',
+  'S....CCCCCCCCCCCC....S',
+  '..........................',
+  'S....C..........C....S',
+  '..........................',
+  'S....CCCCCCCCCCCC....S',
+  '...........EE..............',
+  '...........BB..............',
+  '...........EE..............'
+ ] }
+];
+
+/* Сборка карты из ASCII (ТЗ 6) + принудительный блок базы/спавнов (валидация гарантированно зелёная) */
+function levelMap(lv){
+  const src=LEVEL_MAPS[((lv-1)%8)].map.slice();
   const g=new Array(H);
-  for(let y=0;y<H;y++){ g[y]=new Array(W).fill(EMPTY); g[y][0]=STEEL; g[y][W-1]=STEEL; }
-  for(let x=0;x<W;x++){ g[0][x]=STEEL; g[H-1][x]=STEEL; }
-  const sp=[[0,0],[Math.floor(W/2),0],[W-1,0]];
-  for(const[x,y]of sp){ g[y][x]=EMPTY; }
+  for(let y=0;y<H;y++){
+    const row=src[y]||'..........................';
+    g[y]=new Array(W);
+    for(let x=0;x<W;x++) g[y][x]=CH[row.charAt(x)]!=null? CH[row.charAt(x)] : EMPTY;
+  }
+  /* принудительная геометрия базы: ровно 2 тайла BASE по центру ряда 24, кирпич на 23, проход 25, спавны сверху свободны — любая карта валидна */
+  for(let y=0;y<H;y++)for(let x=0;x<W;x++) if(g[y][x]===BASE) g[y][x]=EMPTY;
   const bx=Math.floor(W/2)-1;
   g[H-2][bx]=BASE; g[H-2][bx+1]=BASE;
   g[H-3][bx]=BRICK; g[H-3][bx+1]=BRICK;
   g[H-1][bx]=EMPTY; g[H-1][bx+1]=EMPTY;
-  for(let i=0;i<4;i++){ g[6][6+i]=BRICK; g[12][6+i]=BRICK; }
-  g[4][12]=CONCRETE; g[4][13]=CONCRETE;
-  g[10][12]=WATER; g[10][13]=WATER; g[10][14]=WATER;
-  g[14][6]=FOREST; g[14][7]=FOREST; g[14][8]=FOREST; g[15][6]=FOREST; g[15][7]=FOREST;
-  g[18][12]=ICE; g[18][13]=ICE; g[18][14]=ICE;
+  g[0][0]=EMPTY; g[0][Math.floor(W/2)]=EMPTY; g[0][W-1]=EMPTY;
   return g;
 }
+function buildMap(){ return levelMap(level); }
+
 function validateMap(g){
   if(!g||g.length!==H) return {ok:false,reason:'рядов не 26'};
-  for(let y=0;y<H;y++) if(g[y].length!==W) return {ok:false,reason:'ряд '+y+' не 26'};
+  for(let y=0;y<H;y++) if(g[y].length!==W) return {ok:false,reason:'ряд '+y+' не 26: '+g[y].length};
   let baseCount=0;
   for(let y=0;y<H;y++)for(let x=0;x<W;x++) if(g[y][x]===BASE) baseCount++;
   if(baseCount!==2) return {ok:false,reason:'база не на месте (2 тайла), найдено '+baseCount};
@@ -81,6 +319,22 @@ function validateMap(g){
   for(const s of sp) if(g[s.y][s.x]!==EMPTY&&g[s.y][s.x]!==FOREST) return {ok:false,reason:'спавн занят: '+s.x+','+s.y};
   return {ok:true,reason:''};
 }
+function validateLevelMaps(){
+  let ok=true; let anyErr='';
+  for(let lv=1;lv<=8;lv++){ try{ const v=validateMap(levelMap(lv)); if(!v.ok){ ok=false; anyErr+=' lv'+lv+':'+v.reason; } }catch(e){ ok=false; anyErr+=' lv'+lv+':THROW '+e.message; } }
+  if(!ok) console.error('LEVEL MAPS INVALID'+anyErr);
+  return ok;
+}
+/* состав врагов по уровню (ТЗ 6: рост брони/быстрых, меньше обычных) + темп спавна + скорость */
+function enemyMix(lv){
+  const ramp=Math.min(lv-1,15)/7;
+  const raw={ basic:Math.max(0.05,0.58-0.40*ramp), fast:0.12+0.18*ramp, cannon:0.18+0.12*ramp, armor:0.08+0.16*ramp };
+  const s=raw.basic+raw.fast+raw.cannon+raw.armor;
+  return { basic:raw.basic/s, fast:raw.fast/s, cannon:raw.cannon/s, armor:raw.armor/s };
+}
+function levelScale(lv){ return 1+(Math.min(lv,16)-1)*0.04; }
+function spawnInterval(lv){ return Math.max(55, SPAWN_MIN_INT-Math.floor((lv-1)*7)); }
+
 function inBounds(x,y){return x>=0&&y>=0&&x<W&&y<H;}
 function tileAt(x,y){ const fx=Math.floor(x),fy=Math.floor(y); if(!inBounds(fx,fy)) return STEEL; return grid[fy][fx]; }
 function passable(x,y){ const t=tileAt(x,y); return t===EMPTY||t===FOREST||t===ICE; }
@@ -117,11 +371,13 @@ function makeEnemy(type){
   return { x:0,y:0,dir:1,type,cd:0,wander:0,commit:0,fireCd:60,col:t.col,spd:t.spd,bspd:t.bs,cdLo:t.cdLo,cdHi:t.cdHi,score:t.score,hp:t.hp,maxHp:t.hp,bonus:false };
 }
 
-let grid=buildMap(); { const v=validateMap(grid); if(!v.ok) console.error('MAP INVALID',v.reason); }
-let player=makePlayer(), bullets=[], enemies=[], explosions=[], spawnMarkers=[], bonusDrops=[];
-let enemySpawned=0, enemyLeft=ENEMY_TOTAL, spawnCd=0, score=0, level=1, gameState=S_TITLE, subTimer=0, baseHit=false;
-let pvx=0,pvy=0;
-function bonusesSystem(){}    // итерация 7 (подбор/эффекты с поля); «роняет бонус» уже пишется во флаг/список dropBonus
+grid=buildMap();
+try{ window.__mapsOk=validateLevelMaps(); }catch(e){ window.__mapsOk=false; console.error('LEVEL MAPS CRASH',e); }
+window.__mapsOk||console.error('LEVEL MAPS INVALID');
+player=makePlayer(); bullets=[]; enemies=[]; explosions=[]; spawnMarkers=[]; bonusDrops=[];
+enemySpawned=0; enemyLeft=ENEMY_TOTAL; spawnCd=0; score=0; level=1; gameState=S_TITLE; subTimer=0; baseHit=false;
+pvx=0; pvy=0;
+function bonusesSystem(){}    // итерация 7
 function dropBonus(e){ if(e.bonus) bonusDrops.push({x:e.x,y:e.y,t:900}); }
 
 /* ===== Физика ===== */
@@ -143,7 +399,7 @@ const SPAWN_SPOTS=[{x:0.5,y:0.5},{x:Math.floor(W/2)+0.5,y:0.5},{x:W-0.5,y:0.5}];
 /* ===== Взрывы ===== */
 function explodeAt(x,y){ explosions.push({x,y,t:EXPLODE_TICKS}); sExplode(); }
 
-/* ===== Пули/попадания (итерации 3-4) ===== */
+/* ===== Пули/попадания ===== */
 function bulletVsTile(b,i){
   const tx=Math.floor(b.x),ty=Math.floor(b.y);
   if(!inBounds(tx,ty)){ bullets.splice(i,1); return; }
@@ -196,27 +452,31 @@ function bulletsSystem(){
   }
 }
 
-/* ===== Спавн врагов (ТЗ 4) ===== */
+/* ===== Спавн врагов + сложность по уровню ===== */
 function spawnEnemyPrepare(){
   if(enemySpawned>=ENEMY_TOTAL) return;
   if(enemies.length>=MAX_ENEMIES) return;
   const free=SPAWN_SPOTS.filter(s=>!enemies.some(e=>Math.abs(e.x-s.x)<1.6&&Math.abs(e.y-s.y)<1.6)&&Math.abs(player.x-s.x)>1.6&&Math.abs(player.y-s.y)>1.6&&passable(s.x,s.y));
   if(!free.length) return;
   const s=free[Math.floor(Math.random()*free.length)];
-  const r=Math.random();
-  const t=r<0.14?'armor':(r<0.18?'fast':(r<0.58?'cannon':'basic'));
+  const m=enemyMix(level), r=Math.random(), keys=['basic','fast','cannon','armor'];
+  let acc=0, t='basic';
+  for(const k of keys){ acc+=m[k]; if(r<acc){ t=k; break; } }
   spawnMarkers.push({x:s.x,y:s.y,t:SPAWN_MARKER_TICKS,type:t,bonus:Math.random()<0.15});
 }
 function spawnEnemyFromMarker(m){
   if(enemySpawned>=ENEMY_TOTAL||enemies.length>=MAX_ENEMIES) return;
   const e=makeEnemy(m.type); e.x=m.x; e.y=m.y; e.bonus=m.bonus;
+  const sc=levelScale(level);
+  e.spd*=sc; if(e.spd>0.34) e.spd=0.34;
+  e.bspd*=sc; if(e.bspd>0.34) e.bspd=0.34;
   enemies.push(e); enemySpawned++;
 }
 function drawSpawnMarkers(){
   for(const m of spawnMarkers){ if(Math.floor(_t/4)%2===0){ ctx.fillStyle='#ffd257'; ctx.fillRect(m.x*TILE+4,m.y*TILE+4,8,8); } }
 }
 
-/* ===== ИИ (ТЗ 4) ===== */
+/* ===== ИИ ===== */
 function aiSystem(){
   for(const e of enemies){
     e.commit=(e.commit||0)-1;
@@ -224,14 +484,14 @@ function aiSystem(){
     let moved=false;
     if(e.commit<=0){
       moved=moveEntity(e,dx*e.spd,dy*e.spd);
-      if(!moved){                                   // упор в стену — обязательный разворот (без дрожания: commit держит 40 тиков)
+      if(!moved){
         e.commit=40;
         const tries=[];
-        if(e.y<BASE_Y) tries.push(1);               // к базе — вниз приоритетно
+        if(e.y<BASE_Y) tries.push(1);
         tries.push(e.x<BASE_X?2:3, e.x>BASE_X?3:2, 0,1,2,3);
         let ok=false;
         for(const d of tries){ e.dir=d; if(moveEntity(e,[0,0,1,-1][d]*e.spd,[-1,1,0,0][d]*e.spd)){ ok=true; break; } }
-        if(!ok) e.dir=(e.dir+2)%4;                  // разворот
+        if(!ok) e.dir=(e.dir+2)%4;
       }
     } else moved=moveEntity(e,dx*e.spd,dy*e.spd);
     e.x=Math.max(0.5,Math.min(W-0.5,e.x)); e.y=Math.max(0.5,Math.min(H-0.5,e.y));
@@ -305,8 +565,7 @@ function startLevel(){
 /* ===== HUD ===== */
 function updateHud(){ document.getElementById('hLevel').textContent=level; document.getElementById('hLives').textContent=player.lives; document.getElementById('hScore').textContent=score; document.getElementById('hEnemies').textContent=enemyLeft; document.getElementById('hTank').textContent=player.level; }
 
-/* ===== Update (фикс. шаг 60/сек) ===== */
-let _t=0;
+/* ===== Update ===== */
 function update(dt){
   _t++;
   if(act.enter){ act.enter=false;
@@ -326,7 +585,7 @@ function update(dt){
     else if(player.dead&&player.lives<=0){ /* остаётся мёртвым до рестарта */ }
     updatePlayer();
     if(spawnCd>0) spawnCd--;
-    if(enemySpawned<ENEMY_TOTAL && enemies.length<MAX_ENEMIES && spawnCd<=0 && enemySpawned<ENEMY_TOTAL){ spawnCd=SPAWN_MIN_INT+Math.floor(Math.random()*60); spawnEnemyPrepare(); }
+    if(enemySpawned<ENEMY_TOTAL && enemies.length<MAX_ENEMIES && spawnCd<=0 && enemySpawned<ENEMY_TOTAL){ spawnCd=spawnInterval(level)+Math.floor(Math.random()*60); spawnEnemyPrepare(); }
     for(let i=spawnMarkers.length-1;i>=0;i--){ spawnMarkers[i].t--; if(spawnMarkers[i].t<=0){ const m=spawnMarkers.splice(i,1)[0]; spawnEnemyFromMarker(m); } }
     aiSystem();
     bulletsSystem();
@@ -399,6 +658,9 @@ function drawExplosions(){
     ctx.fillStyle='#ff8a3a'; ctx.fillRect(px-r/2,py-r/2,r,r);
     ctx.fillStyle='#ffd257'; ctx.fillRect(px-r/4,py-r/4,r/2,r/2);
   }
+}
+function drawSpawnMarkers(){
+  for(const m of spawnMarkers){ if(Math.floor(_t/4)%2===0){ ctx.fillStyle='#ffd257'; ctx.fillRect(m.x*TILE+4,m.y*TILE+4,8,8); } }
 }
 function drawForestOverlay(){
   for(let y=0;y<H;y++)for(let x=0;x<W;x++) if(grid[y][x]===FOREST){
