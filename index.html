@@ -22,11 +22,12 @@
   <div class="lbl" style="margin-top:10px">SCORE</div><b id="hScore">0</b>
   <div class="lbl" style="margin-top:10px">ENEMIES</div><b id="hEnemies">20</b>
   <div class="lbl" style="margin-top:10px">TANK</div><b id="hTank">1</b>
+  <div class="lbl" style="margin-top:10px">POWER</div><b id="hPower">—</b>
 </div>
 <script>
 "use strict";
 window.__bootErr=null; window.addEventListener('error',e=>{ window.__bootErr=(window.__bootErr||'')+'|'+e.message; });
-/* ===== Константы (раздел 1/3/4/6) ===== */
+/* ===== Константы (раздел 1/3/4/6/5) ===== */
 const TILE=16, W=26, H=26, FIELD_W=W*TILE, FIELD_H=H*TILE, HUD_W=80, TOTAL_W=FIELD_W+HUD_W;
 const FPS=60, DT=1/FPS, MAX_FRAME=1/10;
 const EMPTY=0, BRICK=1, CONCRETE=2, STEEL=3, FOREST=4, WATER=5, ICE=6, BASE=7;
@@ -42,11 +43,12 @@ const clamp=(v,a,b)=>v<a?a:v>b?b:v;
 const SPAWN_MARKER_TICKS=60;
 const SPAWN_MIN_INT=120;
 const BASE_X=Math.floor(W/2)+0.5, BASE_Y=H-3.5;
-let _t=0;
-/* ===== Состояние — ВЫШЕ любых вызовов (levelMap/buildMap/player читают их на буте; TDZ-safe) ===== */
-let grid, player, bullets=[], enemies=[], explosions=[], spawnMarkers=[], bonusDrops=[];
-let enemySpawned=0, enemyLeft=ENEMY_TOTAL, spawnCd=0, score=0, level=1, gameState=S_TITLE, subTimer=0, baseHit=false;
-let pvx=0, pvy=0;
+/* Бонусы (ТЗ 5): жизнь на поле 15 с, мигание 3 с перед исчезновением */
+const BONUS_LIFE_T=900, BONUS_BLINK_T=180;
+const HELMET_T=1200, SHOVEL_T=1200, FREEZE_T=600, PISTOL_T=1200;
+const BONUS_TYPES=['grenade','helmet','shovel','star','tank','timer','pistol'];
+const BONUS_LETTER={grenade:'Г',helmet:'К',shovel:'Л',star:'З',tank:'Т',timer:'ТМ',pistol:'П'};
+const BONUS_COL={grenade:'#ff6b6b',helmet:'#7ec8e8',shovel:'#e0b03a',star:'#ffd257',tank:'#8f7ec8',timer:'#7ee0b0',pistol:'#e08a7e'};
 
 const CH={'.':EMPTY,'B':BRICK,'S':STEEL,'C':CONCRETE,'W':WATER,'F':FOREST,'I':ICE,'E':BASE};
 /* Типы врагов (ТЗ 4): обычный / быстрый / пушечный / бронированный */
@@ -59,7 +61,7 @@ const ENEMY_TYPES={
 const TYPE_KEYS=['basic','fast','cannon','armor'];
 const R=(n,c)=>c.repeat(n);
 
-/* ===== 8 ASCII-карт 26×26 (ТЗ 6: массив строк 26×26, символ→тип, в коде) ===== */
+/* ===== 8 ASCII-карт 26×26 (ТЗ 6) ===== */
 const LEVEL_MAPS=[
 { name:'Пустырь', map:[
   '..........................',
@@ -287,7 +289,6 @@ const LEVEL_MAPS=[
  ] }
 ];
 
-/* Сборка карты из ASCII (ТЗ 6) + принудительный блок базы/спавнов (валидация гарантированно зелёная) */
 function levelMap(lv){
   const src=LEVEL_MAPS[((lv-1)%8)].map.slice();
   const g=new Array(H);
@@ -296,7 +297,6 @@ function levelMap(lv){
     g[y]=new Array(W);
     for(let x=0;x<W;x++) g[y][x]=CH[row.charAt(x)]!=null? CH[row.charAt(x)] : EMPTY;
   }
-  /* принудительная геометрия базы: ровно 2 тайла BASE по центру ряда 24, кирпич на 23, проход 25, спавны сверху свободны — любая карта валидна */
   for(let y=0;y<H;y++)for(let x=0;x<W;x++) if(g[y][x]===BASE) g[y][x]=EMPTY;
   const bx=Math.floor(W/2)-1;
   g[H-2][bx]=BASE; g[H-2][bx+1]=BASE;
@@ -325,7 +325,6 @@ function validateLevelMaps(){
   if(!ok) console.error('LEVEL MAPS INVALID'+anyErr);
   return ok;
 }
-/* состав врагов по уровню (ТЗ 6: рост брони/быстрых, меньше обычных) + темп спавна + скорость */
 function enemyMix(lv){
   const ramp=Math.min(lv-1,15)/7;
   const raw={ basic:Math.max(0.05,0.58-0.40*ramp), fast:0.12+0.18*ramp, cannon:0.18+0.12*ramp, armor:0.08+0.16*ramp };
@@ -363,22 +362,37 @@ let ac=null;
 function audioFirstGlow(){ if(ac) return; try{ ac=new (window.AudioContext||window.webkitAudioContext)(); if(ac.state==='suspended') ac.resume(); }catch(e){ ac=null; } }
 function beep(f,d,t,v){ if(!ac) return; try{ const o=ac.createOscillator(),g=ac.createGain(); o.type=t||'square'; o.frequency.setValueAtTime(f,ac.currentTime); g.gain.setValueAtTime(v||0.04,ac.currentTime); g.gain.exponentialRampToValueAtTime(0.0001,ac.currentTime+d/1000); o.connect(g); g.connect(ac.destination); o.start(); o.stop(ac.currentTime+d/1000+0.02); }catch(e){} }
 function sExplode(){ beep(160,90,'sawtooth',0.05); beep(90,120,'sawtooth',0.04); }
+function sBonus(){ beep(900,70,'square',0.03); beep(1200,50,'square',0.02); }
 
 /* ===== Сущности ===== */
-function makePlayer(){ return { x:Math.floor(W/2)+0.5, y:H-3.5, dir:0, cd:0, lives:3, state:'alive', dead:false, spawnCd:0, immortal:0, level:1 }; }
+function makePlayer(){ return { x:Math.floor(W/2)+0.5, y:H-3.5, dir:0, cd:0, lives:3, state:'alive', dead:false, spawnCd:0, immortal:0, level:1, helmetT:0, pistolT:0 }; }
 function makeEnemy(type){
   const t=ENEMY_TYPES[type]||ENEMY_TYPES.basic;
   return { x:0,y:0,dir:1,type,cd:0,wander:0,commit:0,fireCd:60,col:t.col,spd:t.spd,bspd:t.bs,cdLo:t.cdLo,cdHi:t.cdHi,score:t.score,hp:t.hp,maxHp:t.hp,bonus:false };
 }
 
+let _t=0;
+let grid, player, bullets=[], enemies=[], explosions=[], spawnMarkers=[], bonusDrops=[];
+let enemySpawned=0, enemyLeft=ENEMY_TOTAL, spawnCd=0, score=0, level=1, gameState=S_TITLE, subTimer=0, baseHit=false;
+let pvx=0,pvy=0, shovelTimer=0, freezeTimer=0, bonusSpawnCd=540;
 grid=buildMap();
 try{ window.__mapsOk=validateLevelMaps(); }catch(e){ window.__mapsOk=false; console.error('LEVEL MAPS CRASH',e); }
 window.__mapsOk||console.error('LEVEL MAPS INVALID');
 player=makePlayer(); bullets=[]; enemies=[]; explosions=[]; spawnMarkers=[]; bonusDrops=[];
 enemySpawned=0; enemyLeft=ENEMY_TOTAL; spawnCd=0; score=0; level=1; gameState=S_TITLE; subTimer=0; baseHit=false;
-pvx=0; pvy=0;
-function bonusesSystem(){}    // итерация 7
-function dropBonus(e){ if(e.bonus) bonusDrops.push({x:e.x,y:e.y,t:900}); }
+pvx=0; pvy=0; shovelTimer=0; freezeTimer=0; bonusSpawnCd=540;
+function bonusesSystem(){ /* тело в update — здесь лишь ссылка */ }
+function dropBonus(e){ if(e.bonus) bonusDrops.push({x:e.x,y:e.y,t:900,type:BONUS_TYPES[Math.floor(Math.random()*BONUS_TYPES.length)]}); }
+function spawnBonusFree(){
+  if(bonusDrops.length>=2) return;
+  for(let tries=0;tries<20;tries++){
+    const x=Math.floor(Math.random()*W), y=Math.floor(Math.random()*H);
+    if(Math.hypot(x+0.5-player.x,y+0.5-player.y)<2.5) continue;
+    if(!passable(x+0.5,y+0.5)) continue;
+    bonusDrops.push({x:x+0.5,y:y+0.5,t:BONUS_LIFE_T,type:BONUS_TYPES[Math.floor(Math.random()*BONUS_TYPES.length)]}); return;
+  }
+}
+function bonusCellSteel(){ const bx=Math.floor(W/2)-1; return [bx,H-3,bx+1,H-3]; }
 
 /* ===== Физика ===== */
 function moveEntity(e,dx,dy){
@@ -399,12 +413,31 @@ const SPAWN_SPOTS=[{x:0.5,y:0.5},{x:Math.floor(W/2)+0.5,y:0.5},{x:W-0.5,y:0.5}];
 /* ===== Взрывы ===== */
 function explodeAt(x,y){ explosions.push({x,y,t:EXPLODE_TICKS}); sExplode(); }
 
+/* ===== Бонусы: эффекты (ТЗ 5, чек 11.8) ===== */
+function applyBonus(tp){
+  score+=500;
+  if(tp==='grenade'){ for(const e of enemies.slice()){ e.hp=0; explodeAt(e.x,e.y); const ei=enemies.indexOf(e); if(ei>=0){ enemies.splice(ei,1); enemyLeft--; } } score+=0; beep(600,60,'square',0.04); }
+  else if(tp==='helmet'){ player.helmetT=HELMET_T; beep(900,70,'square',0.03); }
+  else if(tp==='shovel'){ shovelTimer=SHOVEL_T; beep(700,60,'square',0.03); }
+  else if(tp==='star'){ player.level=Math.min(4,player.level+1); beep(1100,80,'square',0.03); }
+  else if(tp==='tank'){ player.lives++; beep(520,90,'square',0.03); }
+  else if(tp==='timer'){ freezeTimer=FREEZE_T; beep(400,120,'square',0.03); }
+  else if(tp==='pistol'){ player.pistolT=PISTOL_T; beep(1000,80,'square',0.03); }
+  sBonus();
+}
+function runShovel(){
+  const bx=Math.floor(W/2)-1;
+  const cells=[[bx,H-3],[bx+1,H-3]];
+  if(shovelTimer>0){ for(const[x,y]of cells) grid[y][x]=STEEL; }
+  else { for(const[x,y]of cells) if(grid[y][x]===STEEL) grid[y][x]=BRICK; }
+}
+
 /* ===== Пули/попадания ===== */
 function bulletVsTile(b,i){
   const tx=Math.floor(b.x),ty=Math.floor(b.y);
   if(!inBounds(tx,ty)){ bullets.splice(i,1); return; }
   const t=grid[ty][tx];
-  if(t===STEEL||t===CONCRETE){ bullets.splice(i,1); beep(300,30,'square',0.02); return; }
+  if(t===STEEL||t===CONCRETE){ if(b.pierce){ /* 4-й уровень/пистолет: пробивает, не исчезает */ return; } bullets.splice(i,1); beep(300,30,'square',0.02); return; }
   if(t===BASE){ bullets.splice(i,1); if(b.owner!=='player'){ baseHit=true; gameState=S_GAMEOVER; subTimer=60; setOverlay(false); beep(110,260,'sawtooth',0.05); } return; }
   if(t===WATER||t===FOREST||t===ICE) return;
   if(t===BRICK){
@@ -433,7 +466,7 @@ function bulletsSystem(){
     for(let j=tanks.length-1;j>=0;j--){
       const tk=tanks[j];
       if(tk.dead) continue;
-      if(tk===player&&player.immortal>0) continue;
+      if(tk===player&&(player.immortal>0||player.helmetT>0)) continue;
       if(Math.abs(tk.x-b.x)<BULLET_HIT_RANGE&&Math.abs(tk.y-b.y)<BULLET_HIT_RANGE){
         bullets.splice(i,1);
         if(b.owner==='player'&&tk!==player){
@@ -441,7 +474,7 @@ function bulletsSystem(){
           if(tk.hp<=0){ const ei=enemies.indexOf(tk); if(ei>=0){ enemies.splice(ei,1); enemyLeft--; } score+=tk.score||100; dropBonus(tk); }
           else beep(420,40,'square',0.03);
         }else if(b.owner!=='player'&&tk===player){
-          player.lives--; player.dead=true; player.state='dead';
+          player.lives--; player.dead=true; player.state='dead'; player.level=Math.max(1,player.level-1);   // ТЗ 3/11.10: понижение на 1
           explodeAt(player.x,player.y);
           if(player.lives<=0){ gameState=S_GAMEOVER; subTimer=0; setOverlay(true,'GAME OVER — жизни кончились'); beep(70,320,'sawtooth',0.05); }
           else { player.spawnCd=RESPAWN_TICKS; beep(240,80,'sawtooth',0.04); }
@@ -452,7 +485,7 @@ function bulletsSystem(){
   }
 }
 
-/* ===== Спавн врагов + сложность по уровню ===== */
+/* ===== Спавн врагов ===== */
 function spawnEnemyPrepare(){
   if(enemySpawned>=ENEMY_TOTAL) return;
   if(enemies.length>=MAX_ENEMIES) return;
@@ -468,8 +501,7 @@ function spawnEnemyFromMarker(m){
   if(enemySpawned>=ENEMY_TOTAL||enemies.length>=MAX_ENEMIES) return;
   const e=makeEnemy(m.type); e.x=m.x; e.y=m.y; e.bonus=m.bonus;
   const sc=levelScale(level);
-  e.spd*=sc; if(e.spd>0.34) e.spd=0.34;
-  e.bspd*=sc; if(e.bspd>0.34) e.bspd=0.34;
+  e.spd=Math.min(e.spd*sc,0.34); e.bspd=Math.min(e.bspd*sc,0.34);
   enemies.push(e); enemySpawned++;
 }
 function drawSpawnMarkers(){
@@ -478,6 +510,7 @@ function drawSpawnMarkers(){
 
 /* ===== ИИ ===== */
 function aiSystem(){
+  if(freezeTimer>0) return;   // ТЗ 5: таймер — враги замирают
   for(const e of enemies){
     e.commit=(e.commit||0)-1;
     const dx=[0,0,1,-1][e.dir], dy=[-1,1,0,0][e.dir];
@@ -514,6 +547,7 @@ function aiSystem(){
 function updatePlayer(){
   if(player.dead) return;
   const spd=0.9/60;
+  const lvlNow=(player.pistolT>0)?4:Math.min(player.level,4);
   let ix=0,iy=0,ndir=player.dir;
   if(isDown('ArrowUp')||isDown('w')||isDown('W')){ iy=-spd; ndir=0; }
   else if(isDown('ArrowDown')||isDown('s')||isDown('S')){ iy=spd; ndir=1; }
@@ -532,14 +566,17 @@ function updatePlayer(){
   if(pvx||pvy) moveEntity(player,pvx,pvy);
   player.cd--; if(player.cd<0)player.cd=0;
   if(act.fire){ act.fire=false;
-    const limit=(player.level>=3?2:PLY_BULLETS_L1);
+    const limit=(lvlNow>=3?2:PLY_BULLETS_L1);
     if(bullets.filter(b=>b.owner==='player').length<limit){
-      bullets.push({x:player.x,y:player.y,dx:[0,0,1,-1][player.dir]*BULLET_SPEED/16,dy:[-1,1,0,0][player.dir]*BULLET_SPEED/16,owner:'player'});
+      const pierce=lvlNow>=4;
+      bullets.push({x:player.x,y:player.y,dx:[0,0,1,-1][player.dir]*BULLET_SPEED/16,dy:[-1,1,0,0][player.dir]*BULLET_SPEED/16,owner:'player',pierce});
       beep(880,40,'square',0.02);
     }
     player.cd=PLAYER_FIRE_CD;
   }
   if(player.immortal>0) player.immortal--;
+  if(player.helmetT>0) player.helmetT--;
+  if(player.pistolT>0) player.pistolT--;
 }
 
 /* ===== Состояния ===== */
@@ -553,6 +590,7 @@ function resetMatch(full){
   grid=buildMap(); brickQ={};
   player=makePlayer(); bullets=[]; enemies=[]; explosions=[]; spawnMarkers=[]; bonusDrops=[];
   enemySpawned=0; enemyLeft=ENEMY_TOTAL; spawnCd=0; score=0; baseHit=false; subTimer=0;
+  shovelTimer=0; freezeTimer=0; bonusSpawnCd=540;
   if(full) level=1;
   setOverlay(false); updateHud();
 }
@@ -563,7 +601,19 @@ function startLevel(){
 }
 
 /* ===== HUD ===== */
-function updateHud(){ document.getElementById('hLevel').textContent=level; document.getElementById('hLives').textContent=player.lives; document.getElementById('hScore').textContent=score; document.getElementById('hEnemies').textContent=enemyLeft; document.getElementById('hTank').textContent=player.level; }
+function updateHud(){
+  document.getElementById('hLevel').textContent=level;
+  document.getElementById('hLives').textContent=player.lives;
+  document.getElementById('hScore').textContent=score;
+  document.getElementById('hEnemies').textContent=enemyLeft;
+  document.getElementById('hTank').textContent=player.level;
+  let pw='';
+  if(player.helmetT>0) pw+='К';
+  if(shovelTimer>0) pw+='Л';
+  if(freezeTimer>0) pw+='Т';
+  if(player.pistolT>0) pw+='П';
+  document.getElementById('hPower').textContent=pw||'—';
+}
 
 /* ===== Update ===== */
 function update(dt){
@@ -582,13 +632,23 @@ function update(dt){
   if(gameState===S_LEVEL){ if(subTimer<=0){ gameState=S_PLAY; setOverlay(false); } }
   if(gameState===S_PLAY){
     if(player.dead&&player.spawnCd>0){ player.spawnCd--; if(player.spawnCd<=0){ const s=spawnPoint(); player.x=s.x; player.y=s.y; player.dead=false; player.dir=0; player.immortal=IMMORTAL_TICKS; beep(660,50,'square',0.03); } }
-    else if(player.dead&&player.lives<=0){ /* остаётся мёртвым до рестарта */ }
+    else if(player.dead&&player.lives<=0){ /* мёртв до рестарта */ }
     updatePlayer();
+    runShovel();
+    if(shovelTimer>0) shovelTimer--;
+    if(freezeTimer>0) freezeTimer--;
     if(spawnCd>0) spawnCd--;
+    if(bonusSpawnCd>0) bonusSpawnCd--;
+    if(bonusSpawnCd<=0 && gameState===S_PLAY){ bonusSpawnCd=540+Math.floor(Math.random()*360); spawnBonusFree(); }
     if(enemySpawned<ENEMY_TOTAL && enemies.length<MAX_ENEMIES && spawnCd<=0 && enemySpawned<ENEMY_TOTAL){ spawnCd=spawnInterval(level)+Math.floor(Math.random()*60); spawnEnemyPrepare(); }
     for(let i=spawnMarkers.length-1;i>=0;i--){ spawnMarkers[i].t--; if(spawnMarkers[i].t<=0){ const m=spawnMarkers.splice(i,1)[0]; spawnEnemyFromMarker(m); } }
     aiSystem();
     bulletsSystem();
+    for(let i=bonusDrops.length-1;i>=0;i--){
+      const d=bonusDrops[i]; d.t--;
+      if(d.t<=0){ bonusDrops.splice(i,1); continue; }
+      if(Math.abs(player.x-d.x)<0.8&&Math.abs(player.y-d.y)<0.8){ applyBonus(d.type); bonusDrops.splice(i,1); }
+    }
     for(let i=explosions.length-1;i>=0;i--){ explosions[i].t--; if(explosions[i].t<=0) explosions.splice(i,1); }
     bonusesSystem();
     if(enemyLeft<=0&&enemies.length===0){ level++; setOverlay(true,'LEVEL '+level); gameState=S_LEVEL; subTimer=90; }
@@ -652,6 +712,16 @@ function drawPlayer(){
 function drawEnemies(){
   for(const e of enemies) drawTankBody(e.x,e.y,e.dir,e.col, e.bonus||(e.type==='armor'&&e.hp<e.maxHp));
 }
+function drawBonuses(){
+  for(const d of bonusDrops){
+    if(d.t<BONUS_BLINK_T&&Math.floor(d.t/4)%2===0) continue;   // мигание 3 с перед исчезновением
+    const px=d.x*TILE, py=d.y*TILE;
+    ctx.fillStyle=BONUS_COL[d.type]||'#ffd257';
+    ctx.fillRect(px+3,py+3,10,10);
+    ctx.fillStyle='#101014';
+    mono(BONUS_LETTER[d.type]||'*',10,px+8,py+10);
+  }
+}
 function drawExplosions(){
   for(const ex of explosions){
     const r=(1-ex.t/EXPLODE_TICKS)*TILE*0.9, px=ex.x*TILE, py=ex.y*TILE;
@@ -675,10 +745,11 @@ function render(){
   drawField();
   if(gameState!==S_TITLE){
     bullets.forEach(b=>{ ctx.fillStyle='#fff'; ctx.fillRect(b.x*TILE-1,b.y*TILE-1,3,3); });
-    drawSpawnMarkers();
     if(gameState!==S_GAMEOVER){ drawPlayer(); drawEnemies(); }
   }
+  drawBonuses();
   drawExplosions();
+  drawSpawnMarkers();
   drawForestOverlay();
   if(gameState===S_TITLE){ ctx.fillStyle='rgba(0,0,0,0.45)'; ctx.fillRect(0,0,FIELD_W,FIELD_H); drawTitle(); }
   if(gameState===S_PAUSE){ ctx.fillStyle='rgba(0,0,0,0.5)'; ctx.fillRect(0,0,FIELD_W,FIELD_H); drawPause(); }
